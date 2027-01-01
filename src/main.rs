@@ -59,9 +59,17 @@ fn tools() -> Vec<Value> {
     }
     v
 }
+// Windows byte-range locking needs read access on append handles.
+fn lockable(path: &std::path::Path) -> Result<fs::File> {
+    Ok(fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?)
+}
 fn audit(n: &str, s: &str, state: &str) -> Result<()> {
     let p = state_dir()?.join("activity.jsonl");
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+    let mut f = lockable(&p)?;
     fs2::FileExt::lock_exclusive(&f)?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -127,10 +135,7 @@ async fn call(b: &Bridge, n: &str, mut a: Value) -> Result<Value> {
                 .any(|s| s.trim() == stack),
             "Protected stack. Use the administration dashboard"
         );
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(state_dir()?.join(format!("lock-{stack}")))?;
+        let f = lockable(&state_dir()?.join(format!("lock-{stack}")))?;
         fs2::FileExt::try_lock_exclusive(&f).context("Another local change is in progress")?;
         audit(n, &stack, "requested")?;
         Some(f)
@@ -245,4 +250,25 @@ fn unique_tools() {
         assert!(seen.insert(t["name"].as_str().unwrap().to_string()));
         assert_eq!(t["inputSchema"]["type"], "object");
     }
+}
+
+#[test]
+fn change_locks_exclude_other_handles_and_release_on_drop() -> Result<()> {
+    let path = env::temp_dir().join(format!(
+        "dockge-mcp-lock-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos()
+    ));
+    {
+        let first = lockable(&path)?;
+        let other = lockable(&path)?;
+        fs2::FileExt::try_lock_exclusive(&first)?;
+        assert!(fs2::FileExt::try_lock_exclusive(&other).is_err());
+        drop(first);
+        fs2::FileExt::try_lock_exclusive(&other)?;
+    }
+    fs::remove_file(path)?;
+    Ok(())
 }
