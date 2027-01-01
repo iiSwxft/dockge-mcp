@@ -1,0 +1,10 @@
+/target/
+.env*
+*.dpapi
+*.log
+*.xml
+*.sqlite*
+*.db
+*.pem
+*.key
+.local/

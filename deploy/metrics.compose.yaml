@@ -1,0 +1,27 @@
+# Private Tailscale deployments only. Use a new, independent random METRICS_TOKEN.
+# Set DOCKER_GID to the group ID of the socket (stat -c %g /var/run/docker.sock).
+# Docker's socket is privileged even with a read-only mount. Only run trusted builds.
+services:
+  dockge-metrics:
+    build:
+      context: ${METRICS_CONTEXT:-..}
+      dockerfile: Dockerfile.metrics
+    environment:
+      METRICS_TOKEN: ${METRICS_TOKEN:?Set a private bearer token}
+    ports:
+      - "${METRICS_BIND_IP:?Set the NAS Tailscale IP}:${METRICS_PORT:-31785}:3000"
+    group_add:
+      - "${DOCKER_GID:?Set Docker socket group ID}"
+    volumes:
+      - type: bind
+        source: ${DOCKER_SOCKET:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 64
