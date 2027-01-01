@@ -1,5 +1,6 @@
 //! Digest comparisons for explicitly public image tags. Never forward Compose
 //! values, credentials, arbitrary registries or redirects to an HTTP client.
+mod versions;
 use anyhow::{Result, ensure};
 use futures_util::{StreamExt, stream};
 use reqwest::{Client, Response};
@@ -13,7 +14,7 @@ use std::{
 pub fn tools() -> Vec<Value> {
     vec![json!({
     "name":"check_updates",
-    "description":"Check known public image tags for digest changes. Uses local container digests if available, then Compose pins. Does not pull images or check for different version tags. Private and unapproved images stay local.",
+    "description":"Check known public image tags for digest changes. Uses local container digests if available, then Compose pins. Compare numbered stable tags in matching variants separately from digest changes. Floating tags cannot identify installed versions. No image pulls. Private and unapproved images stay local.",
     "inputSchema":{"type":"object","properties":{
     "stack_name":{"type":"string","pattern":"^[a-z0-9_-]{1,128}$"},
     "refresh":{"type":"boolean","description":"Bypass the five-minute registry cache."}
@@ -85,10 +86,20 @@ fn parse(s: &str) -> Option<Image> {
         .strip_prefix("library/")
         .filter(|r| !r.contains('/'))
         .unwrap_or(repo);
-    if docker_hub && repo.starts_with("ghcr.io/") {
+    if docker_hub
+        && ["ghcr.io/", "lscr.io/", "codeberg.org/"]
+            .iter()
+            .any(|h| repo.starts_with(h))
+    {
         return None;
     }
-    let path = repo.strip_prefix("ghcr.io/").unwrap_or(repo);
+    if repo.starts_with("lscr.io/") && !repo.starts_with("lscr.io/linuxserver/") {
+        return None;
+    }
+    let path = ["ghcr.io/", "lscr.io/", "codeberg.org/"]
+        .iter()
+        .find_map(|h| repo.strip_prefix(h))
+        .unwrap_or(repo);
     if (repo.contains('/') && repo.split('/').next()?.contains('.') && repo == path)
         || (repo.starts_with("localhost/") || (repo != path && !path.contains('/')))
         || path.split('/').any(|p| {
@@ -142,21 +153,44 @@ async fn read_json(mut res: Response, limit: usize) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-async fn manifest(client: &Client, key: &str, refresh: bool) -> Option<Manifest> {
-    if !refresh {
-        let cached = CACHE.lock().ok()?.get(key).cloned();
-        if let Some((at, m)) = cached
-            && at.elapsed() < Duration::from_secs(300)
+// Retry idempotent registry reads once on transport failure or a gateway error.
+// Do not repeat denials, missing tags, or rate-limited calls.
+async fn public_get(request: reqwest::RequestBuilder) -> Option<Response> {
+    let first = request.try_clone()?.send().await;
+    match first {
+        Ok(r)
+            if !matches!(r.status().as_u16(), 502..=504)
+                || r.headers().contains_key("retry-after") =>
         {
-            return Some(m);
+            Some(r)
+        }
+        _ => {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            request.send().await.ok()
         }
     }
-    let (name, tag) = key.split_once(':')?;
+}
+
+async fn registry_auth(client: &Client, name: &str) -> Option<(&'static str, String, String)> {
     let (registry, auth, service, path) = if let Some(path) = name.strip_prefix("ghcr.io/") {
         (
             "ghcr.io",
             "https://ghcr.io/token",
             "ghcr.io",
+            path.to_owned(),
+        )
+    } else if let Some(path) = name.strip_prefix("lscr.io/linuxserver/") {
+        (
+            "lscr.io",
+            "https://ghcr.io/token",
+            "ghcr.io",
+            format!("linuxserver/{path}"),
+        )
+    } else if let Some(path) = name.strip_prefix("codeberg.org/") {
+        (
+            "codeberg.org",
+            "https://codeberg.org/v2/token",
+            "container_registry",
             path.to_owned(),
         )
     } else {
@@ -172,30 +206,56 @@ async fn manifest(client: &Client, key: &str, refresh: bool) -> Option<Manifest>
         )
     };
     let scope = format!("repository:{path}:pull");
-    let response = client
-        .get(auth)
-        .query(&[("service", service), ("scope", &scope)])
-        .send()
-        .await
-        .ok()?;
+    let response = public_get(
+        client
+            .get(auth)
+            .query(&[("service", service), ("scope", &scope)]),
+    )
+    .await?;
     let grant = read_json(response, 65536).await?;
     let token = grant
         .get("token")
         .or_else(|| grant.get("access_token"))?
         .as_str()?;
+    Some((registry, path, token.to_owned()))
+}
+
+async fn manifest(client: &Client, key: &str, refresh: bool) -> Option<Manifest> {
+    fetch_manifest(client, key, refresh, &mut false).await
+}
+async fn fetch_manifest(
+    client: &Client,
+    key: &str,
+    refresh: bool,
+    missing: &mut bool,
+) -> Option<Manifest> {
+    if !refresh {
+        let cached = CACHE.lock().ok()?.get(key).cloned();
+        if let Some((at, m)) = cached
+            && at.elapsed() < Duration::from_secs(300)
+        {
+            return Some(m);
+        }
+    }
+    let (name, tag) = key.split_once(':')?;
+    let (registry, path, token) = registry_auth(client, name).await?;
     let formats = concat!(
         "application/vnd.oci.image.index.v1+json, ",
         "application/vnd.docker.distribution.manifest.list.v2+json, ",
         "application/vnd.oci.image.manifest.v1+json, ",
         "application/vnd.docker.distribution.manifest.v2+json"
     );
-    let r = client
-        .get(format!("https://{registry}/v2/{path}/manifests/{tag}"))
-        .bearer_auth(token)
-        .header("Accept", formats)
-        .send()
-        .await
-        .ok()?;
+    let r = public_get(
+        client
+            .get(format!("https://{registry}/v2/{path}/manifests/{tag}"))
+            .bearer_auth(token)
+            .header("Accept", formats),
+    )
+    .await?;
+    if r.status() == reqwest::StatusCode::NOT_FOUND {
+        *missing = true;
+        return None;
+    }
     let digest = r
         .headers()
         .get("docker-content-digest")?
@@ -232,7 +292,7 @@ struct Row {
 }
 impl Row {
     fn summarize(self, public: &BTreeSet<String>, manifests: &HashMap<String, Manifest>) -> Value {
-        let mut out = json!({"stack":self.stack,"service":self.service,"status":"unknown"});
+        let mut out = json!({"stack":self.stack,"service":self.service,"status":"unknown","has_runtime_digest":self.runtime.is_some()});
         let Some(image) = self.image else {
             out["reason"] = json!("Unresolved, local build or unsupported registry.");
             return out;
@@ -398,36 +458,82 @@ pub async fn run(b: &crate::Bridge, name: &str, args: Value) -> Result<Value> {
         .timeout(Duration::from_secs(4))
         .build()?;
     let mut results = HashMap::new();
-    let omitted = keys.len().saturating_sub(32);
-    let pending = stream::iter(keys.into_iter().take(32))
+    let mut missing = BTreeSet::new();
+    let omitted = keys.len().saturating_sub(128);
+    let repos: BTreeSet<_> = keys
+        .iter()
+        .take(128)
+        .filter_map(|key| key.split_once(':').map(|p| p.0.to_owned()))
+        .collect();
+    let mut catalogs = HashMap::new();
+    let tag_work = async {
+        let mut pending = stream::iter(repos)
+            .map(|repo| {
+                let client = &client;
+                async move {
+                    let v = versions::catalog(client, &repo, refresh).await;
+                    (repo, v)
+                }
+            })
+            .buffer_unordered(6);
+        while let Some((repo, cat)) = pending.next().await {
+            if let Some(c) = cat {
+                catalogs.insert(repo, c);
+            }
+        }
+    };
+    let pending = stream::iter(keys.into_iter().take(128))
         .map(|key| {
             let client = &client;
             async move {
-                let result = manifest(client, &key, refresh).await;
-                (key, result)
+                let mut absent = false;
+                let result = fetch_manifest(client, &key, refresh, &mut absent).await;
+                (key, result, absent)
             }
         })
         .buffer_unordered(4);
     tokio::pin!(pending);
-    let _ = tokio::time::timeout(Duration::from_secs(12), async {
-        while let Some((key, manifest)) = pending.next().await {
+    let digest_work = async {
+        while let Some((key, manifest, absent)) = pending.next().await {
+            if absent {
+                missing.insert(key);
+                continue;
+            }
             let Some(m) = manifest else { continue };
             results.insert(key, m);
         }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(35), async {
+        tokio::join!(tag_work, digest_work);
     })
     .await;
-    let items = rows
+    let mut items = rows
         .into_iter()
-        .map(|r| r.summarize(&public, &results))
+        .map(|r| {
+            let mut v = r.summarize(&public, &results);
+            if v["image"].as_str().is_some_and(|k|missing.contains(k)){
+                v["status"]=json!("tag_missing");
+                v["reason"]=json!("Registry returned HTTP 404 for this public tag. Review the published tags before pulling.");
+            }
+            versions::attach(&mut v, &catalogs);
+            v
+        })
         .collect::<Vec<_>>();
+    versions::resolve_floating(&client, &mut items, refresh).await;
+    let unique_newer = items
+        .iter()
+        .filter(|row| row["version"]["status"] == "newer_tag")
+        .filter_map(|row| row["image"].as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
     let changed = items
         .iter()
         .filter(|i| i["status"] == "digest_changed")
         .count();
     Ok(
-        json!({"items":items,"digest_changes":changed,"inventory_available":runtime.is_some(),
+        json!({"items":items,"unique_newer_images":unique_newer,"digest_changes":changed,"newer_tags":items.iter().filter(|r|r["version"]["status"]=="newer_tag").count(),"version_catalogs":catalogs.len(),"inventory_available":runtime.is_some(),
  "unobserved_stacks":unknown,"registry_lookups_over_limit":omitted,"partial_inventory":runtime.as_ref().and_then(|v|v["partial"].as_bool()),
- "scope":"Same-tag digest changes only. A changed digest may be a rebuild. Without telemetry the reference is a Compose pin, not proof of what is running. Exact public references can be added in DOCKGE_PUBLIC_IMAGES."}),
+ "scope":"Version results compare declared numeric tags with the highest observed stable registry tag of the same variant. Major changes require review. Rolling tags are not installed versions. A changed digest may be a rebuild. Without telemetry the reference is a Compose pin, not proof of what is running. Exact public references can be added in DOCKGE_PUBLIC_IMAGES."}),
     )
 }
 
@@ -441,6 +547,9 @@ mod tests {
     fn canonicalizes_public_images_only() {
         assert_eq!(parse("docker.io/library/nginx"), parse("nginx:latest"));
         assert!(parse("ghcr.io/group/project:1").is_some());
+        assert!(parse("lscr.io/linuxserver/demo:latest").is_some());
+        assert!(parse("codeberg.org/example/app:1").is_some());
+        assert!(parse("lscr.io/other/app:1").is_none());
         for s in [
             "local.example/app:v1",
             "https://evil",

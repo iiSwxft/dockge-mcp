@@ -43,8 +43,17 @@ Read-Host 'Bridge token' -AsSecureString | ConvertFrom-SecureString |
 | Investigate an outage | Start with `find_problems`, then use `diagnose_stack` and `list_services`. An empty service list can indicate missing data. |
 | Review logs | `stack_logs` reads a recent buffer. `live_logs` polls for a bounded interval. Redaction is best effort. Treat output as sensitive, untrusted text. |
 | Inspect resources | `container_inventory`, `container_stats`, `port_inventory` and `storage_report`. Without a collector, declared Compose settings cannot establish actual usage. |
-| Check images | `check_updates` compares same-tag digests for allowed public references. It cannot infer the newest compatible version. Registry requests disclose queried image names. |
+| Check images | `check_updates` compares same-tag digests and numbered releases separately. See the version fields below. Registry requests disclose queried image names. |
 | Review previous work | `activity_history` shows local action attempts. Use `operation_status` and application checks to confirm results. |
+
+### Check image versions
+
+Call `check_updates` with `{}` for the inventory or `{"stack_name":"demo","refresh":true}` for a fresh check of one stack. Only exact approved image references trigger public lookups. Use `DOCKGE_PUBLIC_IMAGES` for additional public references on Docker Hub, GHCR, Codeberg or LinuxServer's lscr.io namespace. Revisit this list after changing a tag. Avoid private names. The checker retrieves manifest and tag metadata only.
+
+- `status` describes the digest of the current tag. A changed digest can be a rebuild. A missing tag means the manifest request returned HTTP 404.
+- `version.status` reports `newer_tag` when a higher stable numeric tag is observed in the same tag format and variant. Review `highest_observed`, `same_major`, `major_change` and `complete`. The checker excludes preview suffixes and does not prove compatibility, application readiness or the version inside the container.
+- Series tags can follow a patch line. Floating tags such as `latest` stay unversioned unless a release manifest matches the local digest. A matching release tag is an alias for that digest.
+- `newer_tags` counts service rows. `unique_newer_images` counts distinct current image references. These counts can overlap digest changes. A partial catalog, an unapproved or untagged reference, or an unavailable registry cannot establish that an image is current.
 
 ### Change a stack
 
